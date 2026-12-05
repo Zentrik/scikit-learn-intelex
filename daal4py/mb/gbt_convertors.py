@@ -212,53 +212,6 @@ class Node:
             right_child=right_child,
         )
 
-    @staticmethod
-    def from_treelite_dict(dict_all_nodes: list[dict[str, Any]], node_id: int) -> "Node":
-        this_node = dict_all_nodes[node_id]
-        is_leaf = "leaf_value" in this_node
-        default_left = this_node.get("default_left", False)
-
-        n_children = 0
-        if "left_child" in this_node:
-            left_child = Node.from_treelite_dict(dict_all_nodes, this_node["left_child"])
-            n_children += 1 + left_child.n_children
-        else:
-            left_child = None
-        if "right_child" in this_node:
-            right_child = Node.from_treelite_dict(
-                dict_all_nodes, this_node["right_child"]
-            )
-            n_children += 1 + right_child.n_children
-        else:
-            right_child = None
-
-        value = this_node["leaf_value"] if is_leaf else this_node["threshold"]
-        split_op = None
-        if not is_leaf:
-            split_op = this_node["comparison_op"]
-            if split_op in (">", ">="):
-                # oneDAL always keeps the lower values in the left child, so
-                # swap the children and rewrite the split to match
-                left_child, right_child = right_child, left_child
-                default_left = not default_left
-                split_op = "<=" if split_op == ">" else "<"
-            elif split_op not in ("<", "<="):
-                raise TypeError(
-                    f"Model to convert contains unsupported split type: {split_op}."
-                )
-
-        return Node(
-            cover=this_node.get("sum_hess", 0.0),
-            is_leaf=is_leaf,
-            default_left=default_left,
-            feature=this_node.get("split_feature_id"),
-            value=value,
-            split_op=split_op,
-            n_children=n_children,
-            left_child=left_child,
-            right_child=right_child,
-        )
-
     def get_split_threshold(self) -> np.float32:
         """Get the float32 threshold this node's split becomes in oneDAL
 
@@ -387,14 +340,6 @@ class TreeList(list):
             root_node = Node.from_lightgbm_dict(tree_dict)
             tl.append(TreeView(tree_id=tree_id, root_node=root_node))
 
-        return tl
-
-    @staticmethod
-    def from_treelite_dict(tl_json: Dict[str, Any]) -> "TreeList":
-        tl = TreeList()
-        for tree_id, tree_dict in enumerate(tl_json["trees"]):
-            root_node = Node.from_treelite_dict(tree_dict["nodes"], 0)
-            tl.append(TreeView(tree_id=tree_id, root_node=root_node))
         return tl
 
     def __setitem__(self):
@@ -1034,35 +979,49 @@ def get_gbt_model_from_catboost(booster: Any) -> Any:
     return mb.model(base_score=intercept), shap_ready
 
 
+# Values of treelite's TaskType and Operator enums
+_TREELITE_TASK_TYPES = {
+    0: "kBinaryClf",
+    1: "kRegressor",
+    2: "kMultiClf",
+    3: "kLearningToRank",
+    4: "kIsolationForest",
+}
+_TREELITE_OPERATORS = {0: "none", 1: "==", 2: "<", 3: "<=", 4: ">", 5: ">="}
+
+
 def get_gbt_model_from_treelite(
     tl_model: "treelite.model.Model",
 ) -> tuple[Any, int, int, bool]:
-    model_json = json.loads(tl_model.dump_as_json())
-    task_type = model_json["task_type"]
+    header = tl_model.get_header_accessor()
+    task_type = _TREELITE_TASK_TYPES.get(int(header.get_field("task_type")[0]))
     if task_type not in ["kBinaryClf", "kRegressor", "kMultiClf", "kIsolationForest"]:
         raise TypeError(f"Model to convert is of unsupported type: {task_type}")
-    if model_json["num_target"] > 1:
+    if header.get_field("num_target")[0] > 1:
         raise TypeError("Multi-target models are not supported.")
-    if model_json["postprocessor"] == "multiclass_ova":
+    postprocessor = header.get_field("postprocessor")
+    if postprocessor == "multiclass_ova":
         raise TypeError(
             "Multi-class classification models that use One-Vs-All are not supported."
         )
-    for tree in model_json["trees"]:
-        if tree["has_categorical_split"]:
-            raise TypeError("Models with categorical features are not supported.")
     num_trees = tl_model.num_tree
+    trees = [_read_treelite_tree(tl_model.get_tree_accessor(i)) for i in range(num_trees)]
     if not num_trees:
         raise TypeError("Model to convert contains no trees.")
 
     # Note: the daal4py module always adds up the scores, but some models
     # might average them instead. In such case, this turns the trees into
     # additive ones by dividing the predictions by the number of nodes beforehand.
-    if model_json["average_tree_output"]:
-        divide_treelite_leaf_values_by_const(model_json, num_trees)
+    if header.get_field("average_tree_output")[0]:
+        for tree in trees:
+            tree["leaf_value"] = tree["leaf_value"] / num_trees
 
-    base_score = model_json["base_scores"]
-    num_class = model_json["num_class"][0]
-    num_feature = model_json["num_feature"]
+    base_scores = header.get_field("base_scores").tolist()
+    base_score = base_scores
+    num_classes = header.get_field("num_class").tolist()
+    num_class = num_classes[0]
+    num_feature = int(header.get_field("num_feature")[0])
+    class_ids = header.get_field("class_id").tolist()
 
     if task_type == "kBinaryClf":
         num_class = 2
@@ -1072,11 +1031,7 @@ def get_gbt_model_from_treelite(
     if num_class > 2:
         shap_ready = False
     else:
-        shap_ready = True
-        for tree in model_json["trees"]:
-            if not tree["nodes"][0].get("sum_hess", False):
-                shap_ready = False
-                break
+        shap_ready = all(tree["cover"][0] for tree in trees)
 
     # In the case of random forests for classification, it might work
     # by averaging predictions without any link function, whereas
@@ -1084,7 +1039,7 @@ def get_gbt_model_from_treelite(
     # convert them to daal4py's logic, but the model can still be used
     # as a regressor that always outputs something between 0 and 1.
     is_regression = "Clf" not in task_type
-    if not is_regression and model_json["postprocessor"] == "identity_multiclass":
+    if not is_regression and postprocessor == "identity_multiclass":
         is_regression = True
         warnings.warn(
             "Attempting to convert classification model which is not"
@@ -1093,14 +1048,14 @@ def get_gbt_model_from_treelite(
         )
 
     looks_like_random_forest = (
-        model_json["postprocessor"] == "identity_multiclass"
-        and len(model_json["base_scores"]) > 1
+        postprocessor == "identity_multiclass"
+        and len(base_scores) > 1
         and task_type == "kMultiClf"
     )
     if looks_like_random_forest:
         if num_class > 2 or len(base_score) > 2:
             raise TypeError("Multi-class random forests are not supported.")
-        if len(model_json["num_class"]) > 1:
+        if len(num_classes) > 1:
             raise TypeError("Multi-output random forests are not supported.")
         if len(base_score) == 2 and base_score[0]:
             raise TypeError("Random forests with base scores are not supported.")
@@ -1109,7 +1064,9 @@ def get_gbt_model_from_treelite(
     # for 2 classes, which is redundant as they sum to 1. daal4py requires
     # only values for the positive class, so they need to be converted.
     if looks_like_random_forest:
-        leave_only_last_treelite_leaf_value(model_json)
+        for tree in trees:
+            assert tree["leaf_value"].shape[1:] == (2,)
+            tree["leaf_value"] = tree["leaf_value"][:, -1]
         base_score = base_score[-1]
 
     # In the case of multi-class classification models, if converted
@@ -1122,39 +1079,41 @@ def get_gbt_model_from_treelite(
     # trees per class, then will need to make up extra trees with
     # zeros to accommodate it.
     if task_type == "kMultiClf" and not looks_like_random_forest:
-        num_trees = len(model_json["trees"])
+        num_trees = len(trees)
         if (num_trees % num_class) != 0:
             shap_ready = False
-            class_ids, num_trees_per_class = np.unique(
-                model_json["class_id"], return_counts=True
-            )
-            # classes without a single tree are absent from 'class_ids'
-            trees_per_class = dict(zip(class_ids.tolist(), num_trees_per_class.tolist()))
+            class_inds, num_trees_per_class = np.unique(class_ids, return_counts=True)
+            # classes without a single tree are absent from 'class_inds'
+            trees_per_class = dict(zip(class_inds.tolist(), num_trees_per_class.tolist()))
             max_tree_per_class = num_trees_per_class.max()
             for class_ind in range(num_class):
                 num_tree_add = max_tree_per_class - trees_per_class.get(class_ind, 0)
                 for _ in range(num_tree_add):
-                    add_empty_tree_to_treelite_json(model_json, class_ind)
+                    trees.append(_empty_treelite_tree())
+                    class_ids.append(class_ind)
 
-        tree_class_orders = model_json["class_id"]
         sequential_ids = np.arange(num_class)
-        num_trees = len(model_json["trees"])
+        num_trees = len(trees)
         assert (num_trees % num_class) == 0
         if not np.array_equal(
-            tree_class_orders, np.tile(sequential_ids, int(num_trees / num_class))
+            class_ids, np.tile(sequential_ids, int(num_trees / num_class))
         ):
-            argsorted_class_indices = np.argsort(tree_class_orders)
+            argsorted_class_indices = np.argsort(class_ids)
             per_class_indices = np.split(argsorted_class_indices, num_class)
             correct_order = np.vstack(per_class_indices).reshape(-1, order="F")
-            model_json["trees"] = [model_json["trees"][ix] for ix in correct_order]
-            model_json["class_id"] = [model_json["class_id"][ix] for ix in correct_order]
+            trees = [trees[ix] for ix in correct_order]
+            class_ids = [class_ids[ix] for ix in correct_order]
 
     # In the case of multi-class classification with base scores,
     # since daal4py only supports scalar intercepts, this follows the
     # same strategy as in catboost of dividing the intercepts equally
     # among the number of trees
     if task_type == "kMultiClf" and not looks_like_random_forest:
-        add_intercept_to_treelite_leafs(model_json, base_score)
+        num_trees_per_class = len(trees) / num_classes[0]
+        for tree, class_id in zip(trees, class_ids):
+            tree["leaf_value"] = (
+                tree["leaf_value"] + base_score[class_id] / num_trees_per_class
+            )
         base_score = None
 
     if isinstance(base_score, list):
@@ -1163,71 +1122,131 @@ def get_gbt_model_from_treelite(
         else:
             raise TypeError("Model to convert is malformed.")
 
-    tree_list = TreeList.from_treelite_dict(model_json)
+    n_iterations = num_trees // (
+        num_class if task_type == "kMultiClf" and not looks_like_random_forest else 1
+    )
+    if is_regression:
+        mb = gbt_reg_model_builder(n_features=num_feature, n_iterations=n_iterations)
+    else:
+        mb = gbt_clf_model_builder(
+            n_features=num_feature, n_iterations=n_iterations, n_classes=num_class
+        )
+    for tree_index, tree in enumerate(trees):
+        _add_treelite_tree(
+            mb, tree, is_regression, class_label=tree_index // n_iterations
+        )
     return (
-        get_gbt_model_from_tree_list(
-            tree_list,
-            n_iterations=num_trees
-            / (
-                num_class
-                if task_type == "kMultiClf" and not looks_like_random_forest
-                else 1
-            ),
-            is_regression=is_regression,
-            n_features=num_feature,
-            n_classes=num_class,
-            base_score=base_score,
-        ),
+        mb.model(base_score=base_score),
         num_class,
         num_feature,
         shap_ready,
     )
 
 
-def divide_treelite_leaf_values_by_const(
-    tl_json: dict[str, Any], divisor: "int | float"
-) -> None:
-    for tree in tl_json["trees"]:
-        for node in tree["nodes"]:
-            if "leaf_value" in node:
-                if isinstance(node["leaf_value"], (list, tuple)):
-                    node["leaf_value"] = list(np.array(node["leaf_value"]) / divisor)
-                else:
-                    node["leaf_value"] /= divisor
+def _read_treelite_tree(tree: "treelite.model.TreeAccessor") -> dict[str, np.ndarray]:
+    """Read a treelite tree into the per-node arrays the oneDAL model builders need"""
+    if tree.get_field("has_categorical_split")[0]:
+        raise TypeError("Models with categorical features are not supported.")
+    left_child = tree.get_field("cleft")
+    right_child = tree.get_field("cright")
+    is_split = left_child != -1
+    split_op = tree.get_field("cmp")
+    unsupported = is_split & ~np.isin(split_op, (2, 3, 4, 5))
+    if unsupported.any():
+        split_type = _TREELITE_OPERATORS.get(int(split_op[unsupported][0]))
+        raise TypeError(
+            f"Model to convert contains unsupported split type: {split_type}."
+        )
+
+    # oneDAL always keeps the lower values in the left child, so swap the
+    # children of '>' and '>=' splits, which then become '<=' and '<'
+    swap = np.isin(split_op, (4, 5))
+    left_inclusive = np.isin(split_op, (3, 4))
+
+    # oneDAL sends an observation left when 'x <= threshold' for a float32
+    # threshold, so use the largest float32 that sends the same float32
+    # observations left as the split being converted. Float64 ones lying
+    # between it and the original threshold do not survive the conversion.
+    value = tree.get_field("threshold")
+    threshold = value.astype(np.float32)
+    goes_left = np.where(left_inclusive, threshold <= value, threshold < value)
+    too_high = is_split & ~goes_left
+    threshold[too_high] = np.nextafter(threshold[too_high], np.float32(-np.inf))
+
+    leaf_vector = tree.get_field("leaf_vector")
+    if leaf_vector.size:
+        begin = tree.get_field("leaf_vector_begin").astype(np.int64)
+        end = tree.get_field("leaf_vector_end").astype(np.int64)
+        has_vector = end > begin
+        vector_size = (end - begin).max()
+        leaf_value = np.zeros((len(left_child), vector_size))
+        leaf_value[has_vector] = leaf_vector[
+            begin[has_vector, np.newaxis] + np.arange(vector_size)
+        ]
+    else:
+        leaf_value = tree.get_field("leaf_value")
+
+    # models from treelite's model builder may not store any hessian sums
+    cover = np.zeros(len(left_child))
+    sum_hess_present = tree.get_field("sum_hess_present").astype(bool)
+    if sum_hess_present.size:
+        cover[sum_hess_present] = tree.get_field("sum_hess")[sum_hess_present]
+
+    return {
+        "left_child": np.where(swap, right_child, left_child),
+        "right_child": np.where(swap, left_child, right_child),
+        "feature": tree.get_field("split_index"),
+        "threshold": threshold,
+        "default_left": tree.get_field("default_left").astype(bool) ^ swap,
+        "leaf_value": leaf_value,
+        "cover": cover,
+    }
 
 
-def leave_only_last_treelite_leaf_value(tl_json: dict[str, Any]) -> None:
-    for tree in tl_json["trees"]:
-        for node in tree["nodes"]:
-            if "leaf_value" in node:
-                assert len(node["leaf_value"]) == 2
-                node["leaf_value"] = node["leaf_value"][-1]
+def _empty_treelite_tree() -> dict[str, np.ndarray]:
+    return {
+        "left_child": np.array([-1]),
+        "right_child": np.array([-1]),
+        "feature": np.array([0]),
+        "threshold": np.array([0.0], dtype=np.float32),
+        "default_left": np.array([False]),
+        "leaf_value": np.array([0.0]),
+        "cover": np.array([0.0]),
+    }
 
 
-def add_intercept_to_treelite_leafs(
-    tl_json: dict[str, Any], base_score: list[float]
-) -> None:
-    num_trees_per_class = len(tl_json["trees"]) / tl_json["num_class"][0]
-    for tree_index, tree in enumerate(tl_json["trees"]):
-        leaf_add = base_score[tl_json["class_id"][tree_index]] / num_trees_per_class
-        for node in tree["nodes"]:
-            if "leaf_value" in node:
-                node["leaf_value"] += leaf_add
+def _add_treelite_tree(
+    mb, tree: dict[str, np.ndarray], is_regression: bool, class_label: int
+):
+    if tree["leaf_value"].ndim > 1:
+        raise TypeError("Models with vector leaf values are not supported.")
+    n_nodes = len(tree["left_child"])
+    if is_regression:
+        tree_id = mb.create_tree(n_nodes)
+    else:
+        tree_id = mb.create_tree(n_nodes=n_nodes, class_label=class_label)
 
-
-def add_empty_tree_to_treelite_json(tl_json: dict[str, Any], class_add: int) -> None:
-    tl_json["class_id"].append(class_add)
-    tl_json["trees"].append(
-        {
-            "num_nodes": 1,
-            "has_categorical_split": False,
-            "nodes": [
-                {
-                    "node_id": 0,
-                    "leaf_value": 0.0,
-                    "data_count": 0,
-                    "sum_hess": 0.0,
-                },
-            ],
-        }
-    )
+    left_child = tree["left_child"].tolist()
+    right_child = tree["right_child"].tolist()
+    feature = tree["feature"].tolist()
+    threshold = tree["threshold"].tolist()
+    default_left = tree["default_left"].tolist()
+    leaf_value = tree["leaf_value"].tolist()
+    cover = tree["cover"].tolist()
+    # oneDAL needs each node added after its parent
+    stack = [(0, ())]
+    while stack:
+        node, parent = stack.pop()
+        if left_child[node] == -1:
+            mb.add_leaf(tree_id, leaf_value[node], cover[node], *parent)
+        else:
+            node_id = mb.add_split(
+                tree_id,
+                feature[node],
+                threshold[node],
+                default_left[node],
+                cover[node],
+                *parent,
+            )
+            stack.append((right_child[node], (node_id, 1)))
+            stack.append((left_child[node], (node_id, 0)))
