@@ -109,27 +109,15 @@ class CatBoostModelData:
 def _get_split_thresholds(
     value: "float | np.ndarray", left_inclusive: "bool | np.ndarray"
 ) -> np.ndarray:
-    """Get the float32 thresholds that splits become in oneDAL.
+    """Get the float32 thresholds that splits become in oneDAL
 
     A split sends an observation left when 'x <= value' holds, or 'x < value'
-    if it is not left-inclusive; oneDAL sends it left when 'x <= threshold'.
-    The threshold is the largest float32 that agrees with the split for every
-    float32 observation - float64 ones lying between it and 'value' do not
-    survive the conversion.
-
-    Parameters
-    ----------
-    value : float or np.ndarray
-        Value that each split compares observations against.
-    left_inclusive : bool or np.ndarray
-        Whether each split sends observations equal to its value left.
-
-    Returns
-    -------
-    np.ndarray
-        The float32 threshold of each split.
+    if not 'left_inclusive'; oneDAL sends it left when 'x <= threshold'. This
+    returns the largest float32 that agrees with the split for every float32
+    observation - float64 ones lying between it and 'value' do not survive
+    the conversion.
     """
-    # in float64, so that the comparisons below are not made in float32
+    # float64, or numpy would compare a float32 against a Python float in float32
     value = np.asarray(value, dtype=np.float64)
     threshold = value.astype(np.float32)
     # a rounded value that no longer goes left would take in observations
@@ -367,11 +355,7 @@ class TreeList(list):
 
 @dataclass
 class _TreeArrays:
-    """A tree held as arrays with one entry per node, as 'add_nodes' takes them
-
-    Node 0 is the root and a leaf has a negative left child. The arrays are
-    the tree's own, so they can be modified in place.
-    """
+    """A tree as per-node arrays: node 0 is the root, leaves have a negative left child"""
 
     left_child: np.ndarray
     right_child: np.ndarray
@@ -383,18 +367,6 @@ class _TreeArrays:
 
     @staticmethod
     def from_leaf_value(leaf_value: float) -> "_TreeArrays":
-        """Get a tree that is a single leaf.
-
-        Parameters
-        ----------
-        leaf_value : float
-            Value of the leaf.
-
-        Returns
-        -------
-        _TreeArrays
-            The tree.
-        """
         return _TreeArrays(
             left_child=np.array([-1]),
             right_child=np.array([-1]),
@@ -409,17 +381,7 @@ class _TreeArrays:
 def _add_tree_arrays(
     mb: Any, tree: _TreeArrays, class_label: Optional[int] = None
 ) -> None:
-    """Add a tree to a model builder.
-
-    Parameters
-    ----------
-    mb : gbt_classification_model_builder or gbt_regression_model_builder
-        Model builder to add the tree to.
-    tree : _TreeArrays
-        Tree to add, with one value per leaf.
-    class_label : int, optional
-        Class to add the tree for, which only a classification builder takes.
-    """
+    """Add a tree to a model builder, with a class label if it is a classifier's"""
     n_nodes = len(tree.left_child)
     if class_label is None:
         tree_id = mb.create_tree(n_nodes)
@@ -1068,9 +1030,7 @@ def get_gbt_model_from_catboost(booster: Any) -> Any:
     return mb.model(base_score=intercept), shap_ready
 
 
-# Values of the 'TaskType' and 'Operator' enums in treelite's model
-# serialization format, which is what its field accessors return. They go by
-# the names that treelite's JSON dumps give them.
+# Values of treelite's TaskType and Operator enums, from its serialization spec
 _TREELITE_TASK_TYPES = {
     0: "kBinaryClf",
     1: "kRegressor",
@@ -1235,21 +1195,10 @@ def get_gbt_model_from_treelite(
 
 
 def _read_treelite_tree(tree: "treelite.model.TreeAccessor") -> _TreeArrays:
-    """Read a tree of a treelite model.
-
-    Parameters
-    ----------
-    tree : treelite.model.TreeAccessor
-        Accessor of the tree to read.
-
-    Returns
-    -------
-    _TreeArrays
-        The tree, with a row of values per leaf if its leaves hold vectors.
-    """
+    """Read a treelite tree into the per-node arrays the oneDAL model builders need"""
     if tree.get_field("has_categorical_split")[0]:
         raise TypeError("Models with categorical features are not supported.")
-    # treelite's fields are views of the model, which is not to be modified
+    # get_field returns views into the model, so copy before modifying
     left_child = tree.get_field("cleft")
     right_child = tree.get_field("cright")
     is_split = left_child >= 0

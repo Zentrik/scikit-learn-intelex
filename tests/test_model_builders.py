@@ -1823,7 +1823,7 @@ def test_sklearn_through_treelite(
     tl_model_bytes = tl_model.serialize_bytes()
     with pytest.warns() if expect_warning else contextlib.suppress():
         d4p_model = d4p.mb.convert_model(tl_model)
-    # the conversion works on arrays that treelite hands out as views of the model
+    # the conversion must not modify the treelite model
     assert tl_model.serialize_bytes() == tl_model_bytes
 
     if expect_regressor:
@@ -2084,7 +2084,7 @@ def test_treelite_multiclass_with_empty_class():
 
 
 def _make_treelite_stump(task_type="kRegressor", opname="<", leaf_values=(1.0, 2.0)):
-    """Build a treelite model that is a single split, with scalar or vector leaves"""
+    """A treelite model with a single split"""
     num_class = np.size(leaf_values[0])
     builder = treelite.model_builder.ModelBuilder(
         threshold_type="float64",
@@ -2124,8 +2124,7 @@ def _make_treelite_stump(task_type="kRegressor", opname="<", leaf_values=(1.0, 2
     return builder.commit()
 
 
-# treelite does not export the values of its enums to Python, but its model
-# builder takes them by name
+# treelite doesn't export its enums to Python, but its model builder takes them by name
 def test_treelite_enum_values():
     for value, task_type in gbt_convertors._TREELITE_TASK_TYPES.items():
         header = _make_treelite_stump(task_type=task_type).get_header_accessor()
@@ -2149,7 +2148,7 @@ def test_treelite_unsupported_vector_leaves():
 
 
 def _get_gbt_tree_arrays(left_child, right_child):
-    """Get the arguments of 'add_nodes' for a tree of the given shape"""
+    """Arguments of 'add_nodes' for a tree of the given shape"""
     n_nodes = len(left_child)
     return (
         np.array(left_child, dtype=np.intp),
@@ -2204,10 +2203,10 @@ def test_gbt_model_builder_add_nodes():
 @pytest.mark.parametrize(
     "left_child,right_child,error",
     [
-        # a child that is not a node of the tree
+        # child index out of range
         ([1, -1, 5, -1, -1], [2, -1, 4, -1, -1], IndexError),
         ([1, -1, 3, -1, -1], [2, -1, -1, -1, -1], IndexError),
-        # a node that is its own descendant, which never runs out of nodes to add
+        # cycle
         ([1, -1, 0, -1, -1], [2, -1, 4, -1, -1], RuntimeError),
     ],
 )

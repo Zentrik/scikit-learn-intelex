@@ -69,8 +69,7 @@ c_gbt_reg_node_id regAddLeafNodeWrapper(c_gbt_regression_model_builder * c_ptr, 
     return c_ptr->addLeafNode(treeId, parentId, position, response, cover);
 }
 
-// Adds the nodes of a tree held as arrays with one entry per node, in which
-// node 0 is the root and a negative left child marks a leaf.
+// Adds a tree from per-node arrays: node 0 is the root, a negative left child marks a leaf
 template <typename Builder>
 void gbtAddNodes(Builder * c_ptr, typename Builder::TreeId treeId, size_t nNodes, const std::ptrdiff_t * leftChild, const std::ptrdiff_t * rightChild, const std::ptrdiff_t * featureIndex, const double * featureValue, const unsigned char * defaultLeft, const double * response, const double * cover)
 {
@@ -94,7 +93,6 @@ void gbtAddNodes(Builder * c_ptr, typename Builder::TreeId treeId, size_t nNodes
             c_ptr->addLeafNode(treeId, current.parentId, current.position, response[node], cover[node]);
             continue;
         }
-        // a child outside of the arrays would be read out of bounds
         if (static_cast<size_t>(leftChild[node]) >= nNodes || rightChild[node] < 0 || static_cast<size_t>(rightChild[node]) >= nNodes)
         {
             throw std::out_of_range("Tree has a child index outside of its nodes.");

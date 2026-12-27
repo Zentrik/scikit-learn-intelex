@@ -51,7 +51,7 @@ cdef extern from "gbt_model_builder.h":
 
 
 cdef size_t gbt_node_count(const ptrdiff_t[::1] left_child, const ptrdiff_t[::1] right_child, const ptrdiff_t[::1] feature_index, const double[::1] feature_value, const unsigned char[::1] default_left, const double[::1] response, const double[::1] cover) except 0:
-    # the nodes are read through pointers, so a shorter array would be read out of bounds
+    # the arrays are read through raw pointers
     cdef size_t n_nodes = left_child.shape[0]
     if n_nodes == 0:
         raise ValueError("A tree needs at least one node.")
@@ -112,18 +112,17 @@ cdef class gbt_classification_model_builder:
 
     def add_nodes(self, c_gbt_clf_tree_id tree_id, const ptrdiff_t[::1] left_child, const ptrdiff_t[::1] right_child, const ptrdiff_t[::1] feature_index, const double[::1] feature_value, const unsigned char[::1] default_left, const double[::1] response, const double[::1] cover):
         '''
-        Add all the nodes of a tree, held as arrays with one entry per node.
+        Add all nodes of a tree from arrays with one entry per node
 
-        Node 0 is the root. A node whose left child is negative is a leaf, of which only
-        the response and the cover are read; the response of the other nodes is not read.
+        Node 0 is the root and a negative left child marks a leaf.
 
-        :param tree-handle tree_id: tree to which the nodes are added, created with as many nodes as the arrays hold
-        :param left_child: index of each node's left child, negative for a leaf
-        :param right_child: index of each node's right child
-        :param feature_index: feature index each node splits on
-        :param feature_value: feature value each node splits on
-        :param default_left: default behaviour of each node in case of missing value
-        :param response: response value to be predicted by each leaf
+        :param tree-handle tree_id: tree to which the nodes are added
+        :param left_child: left child of each node
+        :param right_child: right child of each node
+        :param feature_index: feature index for splitting
+        :param feature_value: feature value for splitting
+        :param default_left: default behaviour in case of missing value
+        :param response: response value for leaf nodes
         :param cover: cover (sum_hess) of each node
         '''
         cdef size_t n_nodes = gbt_node_count(left_child, right_child, feature_index, feature_value, default_left, response, cover)
@@ -192,18 +191,17 @@ cdef class gbt_regression_model_builder:
 
     def add_nodes(self, c_gbt_reg_tree_id tree_id, const ptrdiff_t[::1] left_child, const ptrdiff_t[::1] right_child, const ptrdiff_t[::1] feature_index, const double[::1] feature_value, const unsigned char[::1] default_left, const double[::1] response, const double[::1] cover):
         '''
-        Add all the nodes of a tree, held as arrays with one entry per node.
+        Add all nodes of a tree from arrays with one entry per node
 
-        Node 0 is the root. A node whose left child is negative is a leaf, of which only
-        the response and the cover are read; the response of the other nodes is not read.
+        Node 0 is the root and a negative left child marks a leaf.
 
-        :param tree-handle tree_id: tree to which the nodes are added, created with as many nodes as the arrays hold
-        :param left_child: index of each node's left child, negative for a leaf
-        :param right_child: index of each node's right child
-        :param feature_index: feature index each node splits on
-        :param feature_value: feature value each node splits on
-        :param default_left: default behaviour of each node in case of missing value
-        :param response: response value to be predicted by each leaf
+        :param tree-handle tree_id: tree to which the nodes are added
+        :param left_child: left child of each node
+        :param right_child: right child of each node
+        :param feature_index: feature index for splitting
+        :param feature_value: feature value for splitting
+        :param default_left: default behaviour in case of missing value
+        :param response: response value for leaf nodes
         :param cover: cover (sum_hess) of each node
         '''
         cdef size_t n_nodes = gbt_node_count(left_child, right_child, feature_index, feature_value, default_left, response, cover)
