@@ -1614,6 +1614,12 @@ def test_split_threshold(value, split_op, expected):
         split_op=split_op,
     )
     assert float(node.get_split_threshold()) == expected
+    # treelite models take the same rule from an array version
+    thresholds = gbt_convertors._get_split_thresholds(
+        np.array([value]), np.array([split_op == "<="])
+    )
+    assert thresholds.dtype == np.float32
+    assert float(thresholds[0]) == expected
 
 
 # LightGBM's predictor zeroes feature values this small before comparing them,
@@ -1820,8 +1826,11 @@ def test_sklearn_through_treelite(
         )
     X[:2] = (X[:2] * 10.0).astype(np.int32).astype(np.float64)
     tl_model = treelite.sklearn.import_model(estimator.fit(X, y))
+    tl_model_bytes = tl_model.serialize_bytes()
     with pytest.warns() if expect_warning else contextlib.suppress():
         d4p_model = d4p.mb.convert_model(tl_model)
+    # the conversion must not modify the treelite model
+    assert tl_model.serialize_bytes() == tl_model_bytes
 
     if expect_regressor:
         assert d4p_model.is_regressor_
@@ -2018,7 +2027,9 @@ def test_treelite_uneven_multiclass():
         builder.end_node()
         builder.end_tree()
     tl_model = builder.commit()
+    tl_model_bytes = tl_model.serialize_bytes()
     d4p_model = d4p.mb.convert_model(tl_model)
+    assert tl_model.serialize_bytes() == tl_model_bytes
 
     X = np.array([[-1.0], [0.0], [1.0]])
     np.testing.assert_almost_equal(
@@ -2076,6 +2087,148 @@ def test_treelite_multiclass_with_empty_class():
         d4p_model.predict_proba(X),
         treelite.gtil.predict(tl_model, X)[:, 0, :],
     )
+
+
+def _make_treelite_stump(task_type="kRegressor", opname="<", leaf_values=(1.0, 2.0)):
+    """A treelite model with a single split"""
+    num_class = np.size(leaf_values[0])
+    builder = treelite.model_builder.ModelBuilder(
+        threshold_type="float64",
+        leaf_output_type="float64",
+        metadata=treelite.model_builder.Metadata(
+            num_feature=1,
+            task_type=task_type,
+            average_tree_output=False,
+            num_target=1,
+            num_class=[num_class],
+            leaf_vector_shape=(1, num_class),
+        ),
+        tree_annotation=treelite.model_builder.TreeAnnotation(
+            num_tree=1, target_id=[0], class_id=[0 if num_class == 1 else -1]
+        ),
+        postprocessor=treelite.model_builder.PostProcessorFunc(
+            name="identity" if num_class == 1 else "softmax"
+        ),
+        base_scores=[0.0] * num_class,
+    )
+    builder.start_tree()
+    builder.start_node(0)
+    builder.numerical_test(
+        feature_id=0,
+        threshold=0.5,
+        default_left=True,
+        opname=opname,
+        left_child_key=1,
+        right_child_key=2,
+    )
+    builder.end_node()
+    for node_key, leaf_value in zip((1, 2), leaf_values):
+        builder.start_node(node_key)
+        builder.leaf(leaf_value)
+        builder.end_node()
+    builder.end_tree()
+    return builder.commit()
+
+
+# treelite doesn't export its enums to Python, but its model builder takes them by name
+def test_treelite_enum_values():
+    for value, task_type in gbt_convertors._TREELITE_TASK_TYPES.items():
+        header = _make_treelite_stump(task_type=task_type).get_header_accessor()
+        assert header.get_field("task_type")[0] == value
+    for opname, value in gbt_convertors._TREELITE_OPERATORS.items():
+        tree = _make_treelite_stump(opname=opname).get_tree_accessor(0)
+        assert tree.get_field("cmp")[0] == value
+
+
+def test_treelite_unsupported_split_type():
+    with pytest.raises(TypeError, match="unsupported split type: ==."):
+        d4p.mb.convert_model(_make_treelite_stump(opname="=="))
+
+
+def test_treelite_unsupported_vector_leaves():
+    tl_model = _make_treelite_stump(
+        task_type="kMultiClf", leaf_values=([1.0, 0.0, 0.5], [0.0, 2.0, 0.5])
+    )
+    with pytest.raises(TypeError, match="vector leaf values"):
+        d4p.mb.convert_model(tl_model)
+
+
+def _get_gbt_tree_arrays(left_child, right_child):
+    """Arguments of 'add_nodes' for a tree of the given shape"""
+    n_nodes = len(left_child)
+    return (
+        np.array(left_child, dtype=np.intp),
+        np.array(right_child, dtype=np.intp),
+        np.zeros(n_nodes, dtype=np.intp),
+        np.linspace(-1.0, 1.0, n_nodes),
+        np.arange(n_nodes, dtype=np.uint8) % 2,
+        np.arange(n_nodes, dtype=np.float64),
+        np.ones(n_nodes),
+    )
+
+
+def test_gbt_model_builder_add_nodes():
+    left_child, right_child = [1, -1, 3, -1, -1], [2, -1, 4, -1, -1]
+    arrays = _get_gbt_tree_arrays(left_child, right_child)
+    _, _, feature, threshold, default_left, response, cover = arrays
+
+    bulk_builder = d4p.gbt_reg_model_builder(n_features=1, n_iterations=1)
+    bulk_builder.add_nodes(bulk_builder.create_tree(len(left_child)), *arrays)
+
+    builder = d4p.gbt_reg_model_builder(n_features=1, n_iterations=1)
+    tree_id = builder.create_tree(len(left_child))
+    node_ids = {}
+    for node, parent, position in [
+        (0, None, 0),
+        (1, 0, 0),
+        (2, 0, 1),
+        (3, 2, 0),
+        (4, 2, 1),
+    ]:
+        parent_args = () if parent is None else (node_ids[parent], position)
+        if left_child[node] < 0:
+            builder.add_leaf(tree_id, response[node], cover[node], *parent_args)
+        else:
+            node_ids[node] = builder.add_split(
+                tree_id,
+                feature[node],
+                threshold[node],
+                default_left[node],
+                cover[node],
+                *parent_args,
+            )
+
+    X = np.array([[-2.0], [-0.5], [0.0], [0.5], [2.0], [np.nan]])
+    predict = d4p.gbt_regression_prediction(fptype="double")
+    np.testing.assert_array_equal(
+        predict.compute(X, bulk_builder.model(base_score=0.0)).prediction,
+        predict.compute(X, builder.model(base_score=0.0)).prediction,
+    )
+
+
+@pytest.mark.parametrize(
+    "left_child,right_child,error",
+    [
+        # child index out of range
+        ([1, -1, 5, -1, -1], [2, -1, 4, -1, -1], IndexError),
+        ([1, -1, 3, -1, -1], [2, -1, -1, -1, -1], IndexError),
+        # cycle
+        ([1, -1, 0, -1, -1], [2, -1, 4, -1, -1], RuntimeError),
+    ],
+)
+def test_gbt_model_builder_add_nodes_malformed(left_child, right_child, error):
+    builder = d4p.gbt_clf_model_builder(n_features=1, n_iterations=1, n_classes=2)
+    tree_id = builder.create_tree(len(left_child), 0)
+    with pytest.raises(error):
+        builder.add_nodes(tree_id, *_get_gbt_tree_arrays(left_child, right_child))
+
+
+def test_gbt_model_builder_add_nodes_uneven_arrays():
+    arrays = list(_get_gbt_tree_arrays([1, -1, -1], [2, -1, -1]))
+    arrays[5] = arrays[5][:2]
+    builder = d4p.gbt_reg_model_builder(n_features=1, n_iterations=1)
+    with pytest.raises(ValueError, match="one entry per node"):
+        builder.add_nodes(builder.create_tree(3), *arrays)
 
 
 def test_sklearn_conversion_suggests_treelite():

@@ -46,6 +46,20 @@ cdef extern from "gbt_model_builder.h":
     cdef c_gbt_clf_node_id clfAddLeafNodeWrapper(c_gbt_classification_model_builder * c_ptr, c_gbt_clf_tree_id treeId, c_gbt_clf_node_id parentId, size_t position, double response, double cover)
     cdef c_gbt_clf_node_id regAddLeafNodeWrapper(c_gbt_regression_model_builder     * c_ptr, c_gbt_reg_tree_id treeId, c_gbt_reg_node_id parentId, size_t position, double response, double cover)
 
+    cdef void clfAddNodesWrapper(c_gbt_classification_model_builder * c_ptr, c_gbt_clf_tree_id treeId, size_t nNodes, const ptrdiff_t * leftChild, const ptrdiff_t * rightChild, const ptrdiff_t * featureIndex, const double * featureValue, const unsigned char * defaultLeft, const double * response, const double * cover) except +
+    cdef void regAddNodesWrapper(c_gbt_regression_model_builder     * c_ptr, c_gbt_reg_tree_id treeId, size_t nNodes, const ptrdiff_t * leftChild, const ptrdiff_t * rightChild, const ptrdiff_t * featureIndex, const double * featureValue, const unsigned char * defaultLeft, const double * response, const double * cover) except +
+
+
+cdef size_t gbt_node_count(const ptrdiff_t[::1] left_child, const ptrdiff_t[::1] right_child, const ptrdiff_t[::1] feature_index, const double[::1] feature_value, const unsigned char[::1] default_left, const double[::1] response, const double[::1] cover) except 0:
+    # the arrays are read through raw pointers
+    cdef size_t n_nodes = left_child.shape[0]
+    if n_nodes == 0:
+        raise ValueError("A tree needs at least one node.")
+    for n_entries in (right_child.shape[0], feature_index.shape[0], feature_value.shape[0], default_left.shape[0], response.shape[0], cover.shape[0]):
+        if n_entries != n_nodes:
+            raise ValueError("The arrays of a tree must all hold one entry per node.")
+    return n_nodes
+
 cdef class gbt_classification_model_builder:
     '''
     Model Builder for gradient boosted trees.
@@ -95,6 +109,24 @@ cdef class gbt_classification_model_builder:
         :rtype: node identifier
         '''
         return clfAddSplitNodeWrapper(self.c_ptr, tree_id, parent_id, position, feature_index, feature_value, default_left, cover)
+
+    def add_nodes(self, c_gbt_clf_tree_id tree_id, const ptrdiff_t[::1] left_child, const ptrdiff_t[::1] right_child, const ptrdiff_t[::1] feature_index, const double[::1] feature_value, const unsigned char[::1] default_left, const double[::1] response, const double[::1] cover):
+        '''
+        Add all nodes of a tree from arrays with one entry per node
+
+        Node 0 is the root and a negative left child marks a leaf.
+
+        :param tree-handle tree_id: tree to which the nodes are added
+        :param left_child: left child of each node
+        :param right_child: right child of each node
+        :param feature_index: feature index for splitting
+        :param feature_value: feature value for splitting
+        :param default_left: default behaviour in case of missing value
+        :param response: response value for leaf nodes
+        :param cover: cover (sum_hess) of each node
+        '''
+        cdef size_t n_nodes = gbt_node_count(left_child, right_child, feature_index, feature_value, default_left, response, cover)
+        clfAddNodesWrapper(self.c_ptr, tree_id, n_nodes, &left_child[0], &right_child[0], &feature_index[0], &feature_value[0], &default_left[0], &response[0], &cover[0])
 
     def model(self, base_score):
         '''
@@ -156,6 +188,24 @@ cdef class gbt_regression_model_builder:
         :rtype: node identifier
         '''
         return regAddSplitNodeWrapper(self.c_ptr, tree_id, parent_id, position, feature_index, feature_value, default_left, cover)
+
+    def add_nodes(self, c_gbt_reg_tree_id tree_id, const ptrdiff_t[::1] left_child, const ptrdiff_t[::1] right_child, const ptrdiff_t[::1] feature_index, const double[::1] feature_value, const unsigned char[::1] default_left, const double[::1] response, const double[::1] cover):
+        '''
+        Add all nodes of a tree from arrays with one entry per node
+
+        Node 0 is the root and a negative left child marks a leaf.
+
+        :param tree-handle tree_id: tree to which the nodes are added
+        :param left_child: left child of each node
+        :param right_child: right child of each node
+        :param feature_index: feature index for splitting
+        :param feature_value: feature value for splitting
+        :param default_left: default behaviour in case of missing value
+        :param response: response value for leaf nodes
+        :param cover: cover (sum_hess) of each node
+        '''
+        cdef size_t n_nodes = gbt_node_count(left_child, right_child, feature_index, feature_value, default_left, response, cover)
+        regAddNodesWrapper(self.c_ptr, tree_id, n_nodes, &left_child[0], &right_child[0], &feature_index[0], &feature_value[0], &default_left[0], &response[0], &cover[0])
 
     def model(self, base_score):
         '''
