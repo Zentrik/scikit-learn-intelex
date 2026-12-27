@@ -18,6 +18,7 @@ import json
 import warnings
 from collections import deque
 from copy import deepcopy
+from dataclasses import dataclass
 from tempfile import NamedTemporaryFile
 from typing import Any, Deque, Dict, List, Optional, Tuple, Union
 
@@ -103,6 +104,39 @@ class CatBoostModelData:
         dpo = self.__data["model_info"]["params"]["data_processing_options"]
         nan_mode = dpo["float_features_binarization"]["nan_mode"]
         return int(nan_mode.lower() == "min")
+
+
+def _get_split_thresholds(
+    value: "float | np.ndarray", left_inclusive: "bool | np.ndarray"
+) -> np.ndarray:
+    """Get the float32 thresholds that splits become in oneDAL.
+
+    A split sends an observation left when 'x <= value' holds, or 'x < value'
+    if it is not left-inclusive; oneDAL sends it left when 'x <= threshold'.
+    The threshold is the largest float32 that agrees with the split for every
+    float32 observation - float64 ones lying between it and 'value' do not
+    survive the conversion.
+
+    Parameters
+    ----------
+    value : float or np.ndarray
+        Value that each split compares observations against.
+    left_inclusive : bool or np.ndarray
+        Whether each split sends observations equal to its value left.
+
+    Returns
+    -------
+    np.ndarray
+        The float32 threshold of each split.
+    """
+    # in float64, so that the comparisons below are not made in float32
+    value = np.asarray(value, dtype=np.float64)
+    threshold = value.astype(np.float32)
+    # a rounded value that no longer goes left would take in observations
+    # that the split sends right
+    too_high = ~np.where(left_inclusive, threshold <= value, threshold < value)
+    threshold[too_high] = np.nextafter(threshold[too_high], np.float32(-np.inf))
+    return threshold
 
 
 class Node:
@@ -213,25 +247,8 @@ class Node:
         )
 
     def get_split_threshold(self) -> np.float32:
-        """Get the float32 threshold this node's split becomes in oneDAL
-
-        The node sends an observation left when 'x < value' or 'x <= value'
-        holds, whichever 'split_op' names; oneDAL sends it left when
-        'x <= threshold'. This returns the largest float32 that agrees with the
-        node for every float32 observation - float64 ones lying between it and
-        'value' do not survive the conversion.
-        """
-        # a rounded value that no longer goes left would take in observations
-        # that the split sends right
-        rounded = np.float32(self.value)
-        rounded_goes_left = (
-            float(rounded) <= self.value
-            if self.split_op == "<="
-            else float(rounded) < self.value
-        )
-        if rounded_goes_left:
-            return rounded
-        return np.nextafter(rounded, np.float32(-np.inf))
+        """Get the float32 threshold this node's split becomes in oneDAL"""
+        return _get_split_thresholds(self.value, self.split_op == "<=")[()]
 
     def get_children(self) -> "Optional[Tuple[Node, Node]]":
         if not self.left_child or not self.right_child:
@@ -346,6 +363,78 @@ class TreeList(list):
         raise NotImplementedError(
             "Use TreeList.from_*() methods to initialize a TreeList"
         )
+
+
+@dataclass
+class _TreeArrays:
+    """A tree held as arrays with one entry per node, as 'add_nodes' takes them
+
+    Node 0 is the root and a leaf has a negative left child. The arrays are
+    the tree's own, so they can be modified in place.
+    """
+
+    left_child: np.ndarray
+    right_child: np.ndarray
+    feature: np.ndarray
+    threshold: np.ndarray
+    default_left: np.ndarray
+    leaf_value: np.ndarray
+    cover: np.ndarray
+
+    @staticmethod
+    def from_leaf_value(leaf_value: float) -> "_TreeArrays":
+        """Get a tree that is a single leaf.
+
+        Parameters
+        ----------
+        leaf_value : float
+            Value of the leaf.
+
+        Returns
+        -------
+        _TreeArrays
+            The tree.
+        """
+        return _TreeArrays(
+            left_child=np.array([-1]),
+            right_child=np.array([-1]),
+            feature=np.array([0]),
+            threshold=np.array([0.0], dtype=np.float32),
+            default_left=np.array([False]),
+            leaf_value=np.array([leaf_value]),
+            cover=np.array([0.0]),
+        )
+
+
+def _add_tree_arrays(
+    mb: Any, tree: _TreeArrays, class_label: Optional[int] = None
+) -> None:
+    """Add a tree to a model builder.
+
+    Parameters
+    ----------
+    mb : gbt_classification_model_builder or gbt_regression_model_builder
+        Model builder to add the tree to.
+    tree : _TreeArrays
+        Tree to add, with one value per leaf.
+    class_label : int, optional
+        Class to add the tree for, which only a classification builder takes.
+    """
+    n_nodes = len(tree.left_child)
+    if class_label is None:
+        tree_id = mb.create_tree(n_nodes)
+    else:
+        tree_id = mb.create_tree(n_nodes=n_nodes, class_label=class_label)
+    mb.add_nodes(
+        tree_id,
+        np.ascontiguousarray(tree.left_child, dtype=np.intp),
+        np.ascontiguousarray(tree.right_child, dtype=np.intp),
+        np.ascontiguousarray(tree.feature, dtype=np.intp),
+        np.ascontiguousarray(tree.threshold, dtype=np.float64),
+        np.ascontiguousarray(tree.default_left, dtype=np.uint8),
+        np.ascontiguousarray(tree.leaf_value, dtype=np.float64),
+        np.ascontiguousarray(tree.cover, dtype=np.float64),
+    )
 
 
 def get_lightgbm_params(booster):
@@ -979,7 +1068,9 @@ def get_gbt_model_from_catboost(booster: Any) -> Any:
     return mb.model(base_score=intercept), shap_ready
 
 
-# Values of treelite's TaskType and Operator enums
+# Values of the 'TaskType' and 'Operator' enums in treelite's model
+# serialization format, which is what its field accessors return. They go by
+# the names that treelite's JSON dumps give them.
 _TREELITE_TASK_TYPES = {
     0: "kBinaryClf",
     1: "kRegressor",
@@ -987,7 +1078,7 @@ _TREELITE_TASK_TYPES = {
     3: "kLearningToRank",
     4: "kIsolationForest",
 }
-_TREELITE_OPERATORS = {0: "none", 1: "==", 2: "<", 3: "<=", 4: ">", 5: ">="}
+_TREELITE_OPERATORS = {"==": 1, "<": 2, "<=": 3, ">": 4, ">=": 5}
 
 
 def get_gbt_model_from_treelite(
@@ -1014,7 +1105,7 @@ def get_gbt_model_from_treelite(
     # additive ones by dividing the predictions by the number of nodes beforehand.
     if header.get_field("average_tree_output")[0]:
         for tree in trees:
-            tree["leaf_value"] = tree["leaf_value"] / num_trees
+            tree.leaf_value /= num_trees
 
     base_scores = header.get_field("base_scores").tolist()
     base_score = base_scores
@@ -1031,7 +1122,7 @@ def get_gbt_model_from_treelite(
     if num_class > 2:
         shap_ready = False
     else:
-        shap_ready = all(tree["cover"][0] for tree in trees)
+        shap_ready = all(tree.cover[0] for tree in trees)
 
     # In the case of random forests for classification, it might work
     # by averaging predictions without any link function, whereas
@@ -1065,9 +1156,11 @@ def get_gbt_model_from_treelite(
     # only values for the positive class, so they need to be converted.
     if looks_like_random_forest:
         for tree in trees:
-            assert tree["leaf_value"].shape[1:] == (2,)
-            tree["leaf_value"] = tree["leaf_value"][:, -1]
+            assert tree.leaf_value.shape[1:] == (2,)
+            tree.leaf_value = tree.leaf_value[:, -1]
         base_score = base_score[-1]
+    if any(tree.leaf_value.ndim > 1 for tree in trees):
+        raise TypeError("Models with vector leaf values are not supported.")
 
     # In the case of multi-class classification models, if converted
     # from xgboost, the order of the trees will be the same - i.e.
@@ -1089,7 +1182,7 @@ def get_gbt_model_from_treelite(
             for class_ind in range(num_class):
                 num_tree_add = max_tree_per_class - trees_per_class.get(class_ind, 0)
                 for _ in range(num_tree_add):
-                    trees.append(_empty_treelite_tree())
+                    trees.append(_TreeArrays.from_leaf_value(0.0))
                     class_ids.append(class_ind)
 
         sequential_ids = np.arange(num_class)
@@ -1111,9 +1204,7 @@ def get_gbt_model_from_treelite(
     if task_type == "kMultiClf" and not looks_like_random_forest:
         num_trees_per_class = len(trees) / num_classes[0]
         for tree, class_id in zip(trees, class_ids):
-            tree["leaf_value"] = (
-                tree["leaf_value"] + base_score[class_id] / num_trees_per_class
-            )
+            tree.leaf_value += base_score[class_id] / num_trees_per_class
         base_score = None
 
     if isinstance(base_score, list):
@@ -1132,8 +1223,8 @@ def get_gbt_model_from_treelite(
             n_features=num_feature, n_iterations=n_iterations, n_classes=num_class
         )
     for tree_index, tree in enumerate(trees):
-        _add_treelite_tree(
-            mb, tree, is_regression, class_label=tree_index // n_iterations
+        _add_tree_arrays(
+            mb, tree, class_label=None if is_regression else tree_index // n_iterations
         )
     return (
         mb.model(base_score=base_score),
@@ -1143,35 +1234,41 @@ def get_gbt_model_from_treelite(
     )
 
 
-def _read_treelite_tree(tree: "treelite.model.TreeAccessor") -> dict[str, np.ndarray]:
-    """Read a treelite tree into the per-node arrays the oneDAL model builders need"""
+def _read_treelite_tree(tree: "treelite.model.TreeAccessor") -> _TreeArrays:
+    """Read a tree of a treelite model.
+
+    Parameters
+    ----------
+    tree : treelite.model.TreeAccessor
+        Accessor of the tree to read.
+
+    Returns
+    -------
+    _TreeArrays
+        The tree, with a row of values per leaf if its leaves hold vectors.
+    """
     if tree.get_field("has_categorical_split")[0]:
         raise TypeError("Models with categorical features are not supported.")
+    # treelite's fields are views of the model, which is not to be modified
     left_child = tree.get_field("cleft")
     right_child = tree.get_field("cright")
-    is_split = left_child != -1
+    is_split = left_child >= 0
     split_op = tree.get_field("cmp")
-    unsupported = is_split & ~np.isin(split_op, (2, 3, 4, 5))
+    ops = _TREELITE_OPERATORS
+    unsupported = is_split & ~np.isin(
+        split_op, [ops["<"], ops["<="], ops[">"], ops[">="]]
+    )
     if unsupported.any():
-        split_type = _TREELITE_OPERATORS.get(int(split_op[unsupported][0]))
+        op_names = {value: name for name, value in ops.items()}
+        split_type = op_names.get(int(split_op[unsupported][0]))
         raise TypeError(
             f"Model to convert contains unsupported split type: {split_type}."
         )
 
     # oneDAL always keeps the lower values in the left child, so swap the
     # children of '>' and '>=' splits, which then become '<=' and '<'
-    swap = np.isin(split_op, (4, 5))
-    left_inclusive = np.isin(split_op, (3, 4))
-
-    # oneDAL sends an observation left when 'x <= threshold' for a float32
-    # threshold, so use the largest float32 that sends the same float32
-    # observations left as the split being converted. Float64 ones lying
-    # between it and the original threshold do not survive the conversion.
-    value = tree.get_field("threshold")
-    threshold = value.astype(np.float32)
-    goes_left = np.where(left_inclusive, threshold <= value, threshold < value)
-    too_high = is_split & ~goes_left
-    threshold[too_high] = np.nextafter(threshold[too_high], np.float32(-np.inf))
+    swap = np.isin(split_op, [ops[">"], ops[">="]])
+    left_inclusive = np.isin(split_op, [ops["<="], ops[">"]])
 
     leaf_vector = tree.get_field("leaf_vector")
     if leaf_vector.size:
@@ -1184,7 +1281,7 @@ def _read_treelite_tree(tree: "treelite.model.TreeAccessor") -> dict[str, np.nda
             begin[has_vector, np.newaxis] + np.arange(vector_size)
         ]
     else:
-        leaf_value = tree.get_field("leaf_value")
+        leaf_value = tree.get_field("leaf_value").astype(np.float64)
 
     # models from treelite's model builder may not store any hessian sums
     cover = np.zeros(len(left_child))
@@ -1192,61 +1289,17 @@ def _read_treelite_tree(tree: "treelite.model.TreeAccessor") -> dict[str, np.nda
     if sum_hess_present.size:
         cover[sum_hess_present] = tree.get_field("sum_hess")[sum_hess_present]
 
-    return {
-        "left_child": np.where(swap, right_child, left_child),
-        "right_child": np.where(swap, left_child, right_child),
-        "feature": tree.get_field("split_index"),
-        "threshold": threshold,
-        "default_left": tree.get_field("default_left").astype(bool) ^ swap,
-        "leaf_value": leaf_value,
-        "cover": cover,
-    }
+    threshold = np.zeros(len(left_child), dtype=np.float32)
+    threshold[is_split] = _get_split_thresholds(
+        tree.get_field("threshold")[is_split], left_inclusive[is_split]
+    )
 
-
-def _empty_treelite_tree() -> dict[str, np.ndarray]:
-    return {
-        "left_child": np.array([-1]),
-        "right_child": np.array([-1]),
-        "feature": np.array([0]),
-        "threshold": np.array([0.0], dtype=np.float32),
-        "default_left": np.array([False]),
-        "leaf_value": np.array([0.0]),
-        "cover": np.array([0.0]),
-    }
-
-
-def _add_treelite_tree(
-    mb, tree: dict[str, np.ndarray], is_regression: bool, class_label: int
-):
-    if tree["leaf_value"].ndim > 1:
-        raise TypeError("Models with vector leaf values are not supported.")
-    n_nodes = len(tree["left_child"])
-    if is_regression:
-        tree_id = mb.create_tree(n_nodes)
-    else:
-        tree_id = mb.create_tree(n_nodes=n_nodes, class_label=class_label)
-
-    left_child = tree["left_child"].tolist()
-    right_child = tree["right_child"].tolist()
-    feature = tree["feature"].tolist()
-    threshold = tree["threshold"].tolist()
-    default_left = tree["default_left"].tolist()
-    leaf_value = tree["leaf_value"].tolist()
-    cover = tree["cover"].tolist()
-    # oneDAL needs each node added after its parent
-    stack = [(0, ())]
-    while stack:
-        node, parent = stack.pop()
-        if left_child[node] == -1:
-            mb.add_leaf(tree_id, leaf_value[node], cover[node], *parent)
-        else:
-            node_id = mb.add_split(
-                tree_id,
-                feature[node],
-                threshold[node],
-                default_left[node],
-                cover[node],
-                *parent,
-            )
-            stack.append((right_child[node], (node_id, 1)))
-            stack.append((left_child[node], (node_id, 0)))
+    return _TreeArrays(
+        left_child=np.where(swap, right_child, left_child),
+        right_child=np.where(swap, left_child, right_child),
+        feature=tree.get_field("split_index").copy(),
+        threshold=threshold,
+        default_left=tree.get_field("default_left").astype(bool) ^ swap,
+        leaf_value=leaf_value,
+        cover=cover,
+    )
