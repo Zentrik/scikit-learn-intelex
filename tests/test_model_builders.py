@@ -1614,6 +1614,12 @@ def test_split_threshold(value, split_op, expected):
         split_op=split_op,
     )
     assert float(node.get_split_threshold()) == expected
+    # treelite models take the same rule from an array version
+    thresholds = gbt_convertors._get_split_thresholds(
+        np.array([value]), np.array([split_op == "<="])
+    )
+    assert thresholds.dtype == np.float32
+    assert float(thresholds[0]) == expected
 
 
 # LightGBM's predictor zeroes feature values this small before comparing them,

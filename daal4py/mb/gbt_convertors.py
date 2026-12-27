@@ -106,27 +106,6 @@ class CatBoostModelData:
         return int(nan_mode.lower() == "min")
 
 
-def _get_split_thresholds(
-    value: "float | np.ndarray", left_inclusive: "bool | np.ndarray"
-) -> np.ndarray:
-    """Get the float32 thresholds that splits become in oneDAL
-
-    A split sends an observation left when 'x <= value' holds, or 'x < value'
-    if not 'left_inclusive'; oneDAL sends it left when 'x <= threshold'. This
-    returns the largest float32 that agrees with the split for every float32
-    observation - float64 ones lying between it and 'value' do not survive
-    the conversion.
-    """
-    # float64, or numpy would compare a float32 against a Python float in float32
-    value = np.asarray(value, dtype=np.float64)
-    threshold = value.astype(np.float32)
-    # a rounded value that no longer goes left would take in observations
-    # that the split sends right
-    too_high = ~np.where(left_inclusive, threshold <= value, threshold < value)
-    threshold[too_high] = np.nextafter(threshold[too_high], np.float32(-np.inf))
-    return threshold
-
-
 class Node:
     """Helper class holding Tree Node information"""
 
@@ -235,8 +214,25 @@ class Node:
         )
 
     def get_split_threshold(self) -> np.float32:
-        """Get the float32 threshold this node's split becomes in oneDAL"""
-        return _get_split_thresholds(self.value, self.split_op == "<=")[()]
+        """Get the float32 threshold this node's split becomes in oneDAL
+
+        The node sends an observation left when 'x < value' or 'x <= value'
+        holds, whichever 'split_op' names; oneDAL sends it left when
+        'x <= threshold'. This returns the largest float32 that agrees with the
+        node for every float32 observation - float64 ones lying between it and
+        'value' do not survive the conversion.
+        """
+        # a rounded value that no longer goes left would take in observations
+        # that the split sends right
+        rounded = np.float32(self.value)
+        rounded_goes_left = (
+            float(rounded) <= self.value
+            if self.split_op == "<="
+            else float(rounded) < self.value
+        )
+        if rounded_goes_left:
+            return rounded
+        return np.nextafter(rounded, np.float32(-np.inf))
 
     def get_children(self) -> "Optional[Tuple[Node, Node]]":
         if not self.left_child or not self.right_child:
@@ -1192,6 +1188,14 @@ def get_gbt_model_from_treelite(
         num_feature,
         shap_ready,
     )
+
+
+def _get_split_thresholds(value: np.ndarray, left_inclusive: np.ndarray) -> np.ndarray:
+    """'Node.get_split_threshold' for the splits of a whole tree"""
+    threshold = value.astype(np.float32)
+    too_high = ~np.where(left_inclusive, threshold <= value, threshold < value)
+    threshold[too_high] = np.nextafter(threshold[too_high], np.float32(-np.inf))
+    return threshold
 
 
 def _read_treelite_tree(tree: "treelite.model.TreeAccessor") -> _TreeArrays:
