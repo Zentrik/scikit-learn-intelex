@@ -2078,6 +2078,84 @@ def test_treelite_multiclass_with_empty_class():
     )
 
 
+def _get_gbt_tree_arrays(left_child, right_child):
+    """Get the arguments of 'add_nodes' for a tree of the given shape"""
+    n_nodes = len(left_child)
+    return (
+        np.array(left_child, dtype=np.intp),
+        np.array(right_child, dtype=np.intp),
+        np.zeros(n_nodes, dtype=np.intp),
+        np.linspace(-1.0, 1.0, n_nodes),
+        np.arange(n_nodes, dtype=np.uint8) % 2,
+        np.arange(n_nodes, dtype=np.float64),
+        np.ones(n_nodes),
+    )
+
+
+def test_gbt_model_builder_add_nodes():
+    left_child, right_child = [1, -1, 3, -1, -1], [2, -1, 4, -1, -1]
+    arrays = _get_gbt_tree_arrays(left_child, right_child)
+    _, _, feature, threshold, default_left, response, cover = arrays
+
+    bulk_builder = d4p.gbt_reg_model_builder(n_features=1, n_iterations=1)
+    bulk_builder.add_nodes(bulk_builder.create_tree(len(left_child)), *arrays)
+
+    builder = d4p.gbt_reg_model_builder(n_features=1, n_iterations=1)
+    tree_id = builder.create_tree(len(left_child))
+    node_ids = {}
+    for node, parent, position in [
+        (0, None, 0),
+        (1, 0, 0),
+        (2, 0, 1),
+        (3, 2, 0),
+        (4, 2, 1),
+    ]:
+        parent_args = () if parent is None else (node_ids[parent], position)
+        if left_child[node] < 0:
+            builder.add_leaf(tree_id, response[node], cover[node], *parent_args)
+        else:
+            node_ids[node] = builder.add_split(
+                tree_id,
+                feature[node],
+                threshold[node],
+                default_left[node],
+                cover[node],
+                *parent_args,
+            )
+
+    X = np.array([[-2.0], [-0.5], [0.0], [0.5], [2.0], [np.nan]])
+    predict = d4p.gbt_regression_prediction(fptype="double")
+    np.testing.assert_array_equal(
+        predict.compute(X, bulk_builder.model(base_score=0.0)).prediction,
+        predict.compute(X, builder.model(base_score=0.0)).prediction,
+    )
+
+
+@pytest.mark.parametrize(
+    "left_child,right_child,error",
+    [
+        # a child that is not a node of the tree
+        ([1, -1, 5, -1, -1], [2, -1, 4, -1, -1], IndexError),
+        ([1, -1, 3, -1, -1], [2, -1, -1, -1, -1], IndexError),
+        # a node that is its own descendant, which never runs out of nodes to add
+        ([1, -1, 0, -1, -1], [2, -1, 4, -1, -1], RuntimeError),
+    ],
+)
+def test_gbt_model_builder_add_nodes_malformed(left_child, right_child, error):
+    builder = d4p.gbt_clf_model_builder(n_features=1, n_iterations=1, n_classes=2)
+    tree_id = builder.create_tree(len(left_child), 0)
+    with pytest.raises(error):
+        builder.add_nodes(tree_id, *_get_gbt_tree_arrays(left_child, right_child))
+
+
+def test_gbt_model_builder_add_nodes_uneven_arrays():
+    arrays = list(_get_gbt_tree_arrays([1, -1, -1], [2, -1, -1]))
+    arrays[5] = arrays[5][:2]
+    builder = d4p.gbt_reg_model_builder(n_features=1, n_iterations=1)
+    with pytest.raises(ValueError, match="one entry per node"):
+        builder.add_nodes(builder.create_tree(3), *arrays)
+
+
 def test_sklearn_conversion_suggests_treelite():
     X, y = make_regression(n_samples=10, n_features=4, random_state=123)
     model = RandomForestRegressor(n_estimators=2).fit(X, y)

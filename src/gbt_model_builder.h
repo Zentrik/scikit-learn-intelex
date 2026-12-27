@@ -19,6 +19,10 @@
 #ifndef _GBT_MODEL_BUILDER_INCLUDED_
 #define _GBT_MODEL_BUILDER_INCLUDED_
 
+#include <cstddef>
+#include <stdexcept>
+#include <vector>
+
 #include <daal.h>
 
 typedef daal::algorithms::gbt::classification::ModelBuilder c_gbt_classification_model_builder;
@@ -63,6 +67,52 @@ c_gbt_clf_node_id clfAddLeafNodeWrapper(c_gbt_classification_model_builder * c_p
 c_gbt_reg_node_id regAddLeafNodeWrapper(c_gbt_regression_model_builder * c_ptr, c_gbt_clf_tree_id treeId, c_gbt_clf_node_id parentId, size_t position, double response, double cover)
 {
     return c_ptr->addLeafNode(treeId, parentId, position, response, cover);
+}
+
+// Adds the nodes of a tree held as arrays with one entry per node, in which
+// node 0 is the root and a negative left child marks a leaf.
+template <typename Builder>
+void gbtAddNodes(Builder * c_ptr, typename Builder::TreeId treeId, size_t nNodes, const std::ptrdiff_t * leftChild, const std::ptrdiff_t * rightChild, const std::ptrdiff_t * featureIndex, const double * featureValue, const unsigned char * defaultLeft, const double * response, const double * cover)
+{
+    struct PendingNode
+    {
+        size_t node;
+        typename Builder::NodeId parentId;
+        size_t position;
+    };
+
+    // oneDAL needs each node added after its parent
+    std::vector<PendingNode> pending;
+    pending.push_back({ 0, Builder::noParent, 0 });
+    while (!pending.empty())
+    {
+        const PendingNode current = pending.back();
+        pending.pop_back();
+        const size_t node = current.node;
+        if (leftChild[node] < 0)
+        {
+            c_ptr->addLeafNode(treeId, current.parentId, current.position, response[node], cover[node]);
+            continue;
+        }
+        // a child outside of the arrays would be read out of bounds
+        if (static_cast<size_t>(leftChild[node]) >= nNodes || rightChild[node] < 0 || static_cast<size_t>(rightChild[node]) >= nNodes)
+        {
+            throw std::out_of_range("Tree has a child index outside of its nodes.");
+        }
+        const typename Builder::NodeId nodeId = c_ptr->addSplitNode(treeId, current.parentId, current.position, static_cast<size_t>(featureIndex[node]), featureValue[node], defaultLeft[node], cover[node]);
+        pending.push_back({ static_cast<size_t>(rightChild[node]), nodeId, 1 });
+        pending.push_back({ static_cast<size_t>(leftChild[node]), nodeId, 0 });
+    }
+}
+
+void clfAddNodesWrapper(c_gbt_classification_model_builder * c_ptr, c_gbt_clf_tree_id treeId, size_t nNodes, const std::ptrdiff_t * leftChild, const std::ptrdiff_t * rightChild, const std::ptrdiff_t * featureIndex, const double * featureValue, const unsigned char * defaultLeft, const double * response, const double * cover)
+{
+    gbtAddNodes(c_ptr, treeId, nNodes, leftChild, rightChild, featureIndex, featureValue, defaultLeft, response, cover);
+}
+
+void regAddNodesWrapper(c_gbt_regression_model_builder * c_ptr, c_gbt_reg_tree_id treeId, size_t nNodes, const std::ptrdiff_t * leftChild, const std::ptrdiff_t * rightChild, const std::ptrdiff_t * featureIndex, const double * featureValue, const unsigned char * defaultLeft, const double * response, const double * cover)
+{
+    gbtAddNodes(c_ptr, treeId, nNodes, leftChild, rightChild, featureIndex, featureValue, defaultLeft, response, cover);
 }
 
 #endif // _GBT_MODEL_BUILDER_INCLUDED_
